@@ -1,5 +1,18 @@
 // 確定した区分値（DB定義書 v7 のチェック制約・基本設計書 v16 5.4 と一致させる）
 
+// 新規登録（No.2）で signUp の options.data に入れて送る規約の版。
+// DB のトリガーが users.terms_version に写す（送らないと登録が失敗する。DB定義書 v7）。
+// （仮）規約の本文が確定したら、版と本文をあわせて直す（2026-11-30 確認）。
+export const TERMS_VERSION = 'v1';
+
+// 企業追加（No.6）で「登録してESを作成」したが企業研究を始めなかったとき、
+// ES作成（No.7）を開いてから理由を表示するために、案内の文言を渡す sessionStorage のキー（v0.2 3.4）
+export const COMPANY_CREATE_NOTICE_KEY = 'shuport:company-create-notice';
+
+// 共通ナビを折りたたんだ状態を、画面を移っても保つための localStorage のキー。
+// レイアウト（layouts/app.blade.php）の head のスクリプトにも同じ値を書いている
+export const SIDEBAR_STATE_KEY = 'shuport:sidebar';
+
 // 業界（17区分。companies.industry のチェック制約）
 export const INDUSTRIES = [
     'メーカー（機械・電機・自動車）',

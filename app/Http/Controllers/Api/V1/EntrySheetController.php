@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\StoreEntrySheetRequest;
+use App\Http\Requests\Api\V1\UpdateEntrySheetRequest;
 use App\Jobs\AiJobBase;
 use App\Jobs\GenerateEsDraftJob;
 use App\Jobs\ResearchCompanyJob;
@@ -15,8 +16,10 @@ use App\Models\User;
 use App\Support\Ai\GeminiApiService;
 use App\Support\AiUsageGate;
 use App\Support\ProblemDetails;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 class EntrySheetController extends Controller
@@ -97,53 +100,131 @@ class EntrySheetController extends Controller
             return ProblemDetails::response(404, 'ESが見つかりません', $request);
         }
 
-        $inFlight = AiJob::query()
-            ->where('entry_sheet_id', $entrySheet->id)
-            ->where('job_type', 'ES生成')
-            ->whereIn('status', ['未処理', '生成中'])
-            ->where('created_at', '>=', now()->subMinutes(5))
-            ->exists();
+        // 同じ ES の二重投入を防ぐ（4.10 2.4）。確認から投入までをロックの中で行う。
+        // 取れないときは、ほかの受付が同じ ES のジョブを入れている途中なので、処理中と同じく 409 を返す
+        try {
+            return Cache::lock('es:gen:'.$entrySheet->id, 10)->block(10, function () use ($request, $user, $entrySheet): JsonResponse {
+                $inFlight = AiJob::query()
+                    ->where('entry_sheet_id', $entrySheet->id)
+                    ->where('job_type', 'ES生成')
+                    ->whereIn('status', ['未処理', '生成中'])
+                    ->where('created_at', '>=', now()->subMinutes(5))
+                    ->exists();
 
-        if ($inFlight) {
+                if ($inFlight) {
+                    return ProblemDetails::response(409, '同じESの生成ジョブが処理中です', $request);
+                }
+
+                if ($limitResponse = $this->generationLimitResponse($request, $user)) {
+                    return $limitResponse;
+                }
+
+                $company = $entrySheet->company;
+                $researchJobId = $this->startResearchIfNeeded($user, $company);
+                // tone は指定があればその値、なければ formal（SV 回答 2026-12-04）
+                $generationJob = $this->startGeneration($user, $company, $entrySheet, (string) ($request->input('tone') ?? 'formal'));
+
+                return response()->json(['data' => [
+                    'entry_sheet_id' => $entrySheet->id,
+                    'company_id' => $company->id,
+                    'generation_job_id' => $generationJob->id,
+                    'research_job_id' => $researchJobId,
+                    'status' => 'processing',
+                    'estimated_seconds' => 15,
+                ]], 202);
+            });
+        } catch (LockTimeoutException) {
             return ProblemDetails::response(409, '同じESの生成ジョブが処理中です', $request);
         }
-
-        if ($limitResponse = $this->generationLimitResponse($request, $user)) {
-            return $limitResponse;
-        }
-
-        $company = $entrySheet->company;
-        $researchJobId = $this->startResearchIfNeeded($user, $company);
-        $generationJob = $this->startGeneration($user, $company, $entrySheet);
-
-        return response()->json(['data' => [
-            'entry_sheet_id' => $entrySheet->id,
-            'company_id' => $company->id,
-            'generation_job_id' => $generationJob->id,
-            'research_job_id' => $researchJobId,
-            'status' => 'processing',
-            'estimated_seconds' => 15,
-        ]], 202);
     }
 
     /**
      * API-24 ES取得: ES作成・編集画面（No.7）の内容を返す（企業名・業界、ES名、設問、回答、AIの初案）。
      * 他人の ES・存在しない ES は 404。
-     * ※ 付録A A.4 の記入後に作る（決定24・AGENTS.md）。受け口のみ。
      */
-    public function show(Request $request): JsonResponse
+    public function show(Request $request, string $entrySheetId): JsonResponse
     {
-        return ProblemDetails::response(501, '未実装です', $request);
+        $entrySheet = EntrySheet::query()
+            ->whereHas('company', fn ($query) => $query->where('user_id', $request->user()->id))
+            ->with(['company', 'answers'])
+            ->find($entrySheetId);
+
+        if ($entrySheet === null) {
+            return ProblemDetails::response(404, 'ESが見つかりません', $request);
+        }
+
+        return response()->json(['data' => $this->toApiArray($entrySheet)]);
     }
 
     /**
      * API-25 ES保存: ES名、設問の追加・削除・並べ替え、回答を保存する
      * （AIの初案の採用・破棄の結果を含む）。設問は最大30件、最大文字数は2,000まで（サーバー側で確認）。
-     * ※ 付録A A.4 の記入後に作る（決定24・AGENTS.md）。受け口のみ。
      */
-    public function update(Request $request): JsonResponse
+    public function update(UpdateEntrySheetRequest $request, string $entrySheetId): JsonResponse
     {
-        return ProblemDetails::response(501, '未実装です', $request);
+        $user = $request->user();
+
+        $entrySheet = EntrySheet::query()
+            ->where('id', $entrySheetId)
+            ->whereHas('company', fn ($q) => $q->where('user_id', $user->id))
+            ->first();
+
+        if ($entrySheet === null) {
+            return ProblemDetails::response(404, 'ESが見つかりません', $request);
+        }
+
+        $questions = $request->validated('questions');
+        $existingAnswerIds = $entrySheet->answers()->pluck('id')->all();
+        $submittedAnswerIds = [];
+
+        foreach ($questions as $index => $question) {
+            $answer = $question['answer'] ?? null;
+            if ($answer !== null && mb_strlen($answer, 'UTF-8') > (int) $question['max_chars']) {
+                return ProblemDetails::response(422, '回答が最大文字数を超えています', $request);
+            }
+
+            $answerId = $question['id'] ?? null;
+            if ($answerId !== null && ! in_array($answerId, $existingAnswerIds, true)) {
+                return ProblemDetails::response(422, '設問IDが不正です', $request);
+            }
+
+            if ($answerId !== null) {
+                $submittedAnswerIds[] = $answerId;
+            }
+
+            $questions[$index]['answer'] = $answer === '' ? null : $answer;
+        }
+
+        DB::transaction(function () use ($entrySheet, $request, $questions, $submittedAnswerIds): void {
+            $entrySheet->title = $request->validated('title');
+            $entrySheet->save();
+
+            $entrySheet->answers()->whereNotIn('id', $submittedAnswerIds)->delete();
+
+            foreach ($questions as $question) {
+                $answerId = $question['id'] ?? null;
+                $values = [
+                    'item_type' => EsAnswer::ITEM_TYPES[$question['type']],
+                    'question' => $question['question_text'],
+                    'max_chars' => (int) $question['max_chars'],
+                    'answer' => $question['answer'] ?? null,
+                    'ai_draft' => $question['ai_draft'] ?? null,
+                    'sort_order' => (int) $question['order'],
+                ];
+
+                if ($answerId === null) {
+                    $entrySheet->answers()->create($values);
+
+                    continue;
+                }
+
+                $entrySheet->answers()->whereKey($answerId)->update($values);
+            }
+        });
+
+        $entrySheet->refresh();
+
+        return response()->json(['data' => $this->toApiArray($entrySheet)]);
     }
 
     /**
@@ -155,6 +236,41 @@ class EntrySheetController extends Controller
     public function pdf(Request $request): JsonResponse
     {
         return ProblemDetails::response(501, '未実装です', $request);
+    }
+
+    /**
+     * API-24・API-25 の data の形に整える。
+     *
+     * @return array<string, mixed>
+     */
+    private function toApiArray(EntrySheet $entrySheet): array
+    {
+        $entrySheet->loadMissing(['company', 'answers']);
+
+        return [
+            'id' => $entrySheet->id,
+            'company_id' => $entrySheet->company_id,
+            'company_name' => $entrySheet->company->company_name,
+            'industry' => $entrySheet->company->industry,
+            'title' => $entrySheet->title,
+            'questions' => $entrySheet->answers
+                ->sortBy('sort_order')
+                ->values()
+                ->map(function (EsAnswer $answer): array {
+                    $type = array_search($answer->item_type, EsAnswer::ITEM_TYPES, true);
+
+                    return [
+                        'id' => $answer->id,
+                        'type' => $type === false ? 'free' : $type,
+                        'question_text' => $answer->question,
+                        'answer' => $answer->answer === '' ? null : $answer->answer,
+                        'ai_draft' => $answer->ai_draft === '' ? null : $answer->ai_draft,
+                        'max_chars' => (int) $answer->max_chars,
+                        'order' => (int) $answer->sort_order,
+                    ];
+                })
+                ->all(),
+        ];
     }
 
     /**
@@ -175,34 +291,80 @@ class EntrySheetController extends Controller
     }
 
     /**
-     * 対象企業に企業研究の結果がなければ、企業研究を開始して job_id を返す。
-     * 上限・メインAI不可のときは開始せず null（ES生成は研究なしで完走させる）。
+     * ES生成を始めるときの企業研究（4.10 2.5 のパターン。確かめる順は BG-01 の事前チェックのとおり。SV 回答 2026-12-04）。
+     * 返す research_job_id は、この受付に結びついた研究の行の ID。行が無いとき（パターン A・上限）だけ null。
+     * 同じ企業の二重投入を防ぐため、確認から投入までを research:{company_id} のロックの中で行う（4.10 2.4）。
      */
     private function startResearchIfNeeded(User $user, Company $company): ?string
     {
-        if ($company->research_generated_at !== null) {
-            return null;
+        try {
+            return Cache::lock('research:'.$company->id, 10)->block(10, function () use ($user, $company): ?string {
+                // ① 処理中の研究がある → パターン C（始めない・数えない。その行の ID を返す）
+                $inFlight = $this->inFlightResearch($company->id);
+
+                if ($inFlight !== null) {
+                    return $inFlight->id;
+                }
+
+                // ② 30日以内に完了した研究がある → パターン A（始めない・数えない）
+                $generatedAt = $company->fresh()?->research_generated_at;
+
+                if ($generatedAt !== null && $generatedAt->greaterThanOrEqualTo(now()->subDays(30))) {
+                    return null;
+                }
+
+                // ③ メインAIを使えない → パターン B-②（研究の行を「失敗」で作る。数えない）
+                if (! app(GeminiApiService::class)->isAvailable()) {
+                    $job = AiJobBase::createRecord('企業研究', $company->id);
+                    $job->update(['status' => '失敗', 'finished_at' => now()]);
+
+                    return $job->id;
+                }
+
+                // ④ 企業研究の上限 → 始めない（行も作らない・数えない）
+                if (! AiUsageGate::researchAllowed($user->id)) {
+                    return null;
+                }
+
+                // ⑤ パターン B-①：行を作って数え、BG-01 を BG-03 より先に投入する
+                $usageLog = AiUsageGate::record($user->id, (string) config('ai.gemini.model'), '企業研究');
+                $job = AiJobBase::createRecord('企業研究', $company->id);
+                ResearchCompanyJob::dispatch($job->id, $company->id, $user->id, $usageLog->id);
+
+                return $job->id;
+            });
+        } catch (LockTimeoutException) {
+            // ロックが取れないとき：処理中の研究があればパターン C、無ければ研究なしで ES生成だけ進める（SV 回答 2026-12-04）
+            return $this->inFlightResearch($company->id)?->id;
         }
+    }
 
-        if (! AiUsageGate::researchAllowed($user->id) || ! app(GeminiApiService::class)->isAvailable()) {
-            return null;
-        }
-
-        AiUsageGate::record($user->id, (string) config('ai.gemini.model'), '企業研究');
-        $job = AiJobBase::createRecord('企業研究', $company->id);
-        ResearchCompanyJob::dispatch($job->id);
-
-        return $job->id;
+    /**
+     * その企業の、処理中（未処理・生成中で5分以内）の企業研究の行。
+     */
+    private function inFlightResearch(string $companyId): ?AiJob
+    {
+        return AiJob::query()
+            ->where('company_id', $companyId)
+            ->where('job_type', '企業研究')
+            ->whereIn('status', ['未処理', '生成中'])
+            ->where('created_at', '>=', now()->subMinutes(5))
+            ->latest('created_at')
+            ->first();
     }
 
     /**
      * AI生成の回数を記録し、ai_jobs 行を作って GenerateEsDraftJob を投入する。
      */
-    private function startGeneration(User $user, Company $company, EntrySheet $entrySheet): AiJob
+    private function startGeneration(User $user, Company $company, EntrySheet $entrySheet, string $tone = 'formal'): AiJob
     {
-        AiUsageGate::record($user->id, (string) config('ai.gemini.model'), 'ES生成');
-        $job = AiJobBase::createRecord('ES生成', $company->id, $entrySheet->id);
-        GenerateEsDraftJob::dispatch($job->id);
+        $usageLog = AiUsageGate::record($user->id, (string) config('ai.gemini.model'), 'ES生成');
+        // ai_jobs の行形状（DB定義書 v7 のチェック制約）: ES生成の行は company_id を
+        // 持たず、entry_sheet_id のみで作る（企業は ES 経由で辿る）。company_id を入れると
+        // 本番 DB のチェック違反で 500 になる（2026-12-01 本番検証で発見）。
+        $job = AiJobBase::createRecord('ES生成', null, $entrySheet->id);
+        // 入力は 4.10 BG-03 の「2. 入力」のとおり（ai_job_id・entry_sheet_id・user_id・usage_log_id・tone）
+        GenerateEsDraftJob::dispatch($job->id, $entrySheet->id, $user->id, $usageLog->id, $tone);
 
         return $job;
     }

@@ -1,22 +1,878 @@
 import { api } from '../lib/api.js';
 
-// No.4 マイページ（詳細設計書 第4章）。取得は API-15、保存は API-16。
-// 入力欄の id と API の項目名の対応は、付録A A.4（API-15・16）の確定に合わせてそろえる。
+const LINK_KINDS = ['GitHub', 'ポートフォリオ', 'Qiita', 'X', 'その他'];
+const LIMITS = {
+    school: 50,
+    department: 50,
+    longText: 1000,
+    qualification: 40,
+    hobby: 200,
+    freeTitle: 50,
+    freeContent: 1000,
+};
+const MAX_EDUCATIONS = 10;
+const MIN_MONTH_YEAR = 1900;
+const MAX_MONTH_YEAR = 2100;
+const TEXTAREA_AUTO_GROW_LIMIT = 500;
+
+const INPUT_CLS =
+    'mt-2 block h-11 w-full min-w-0 rounded-xl border border-slate-300 bg-white px-3 text-sm placeholder:text-slate-400 outline-none focus:border-brand disabled:cursor-not-allowed disabled:bg-slate-50';
+const MONTH_CONTROL_CLS =
+    'flex h-11 min-w-0 items-center justify-between rounded-xl border border-slate-300 bg-white px-3 text-sm font-normal outline-none focus:border-brand disabled:cursor-not-allowed disabled:bg-slate-50';
+const TEXTAREA_CLS =
+    'mt-2 block w-full min-w-0 rounded-xl border border-slate-300 bg-white px-3 py-3 text-sm placeholder:text-slate-400 outline-none focus:border-brand';
+const ROW_CLS = 'grid gap-3 rounded-xl bg-slate-50 p-3 sm:grid-cols-2';
+const QUAL_ROW_CLS = 'flex flex-col items-end gap-2 rounded-xl bg-slate-50 p-3 sm:flex-row sm:gap-4';
+const monthPickerSync = new WeakMap();
+const autoResizeTextareas = new WeakSet();
+const textareaMaxHeightCache = new WeakMap();
+
+let monthPickerId = 0;
+let selectFieldId = 0;
+let activeMonthPicker;
+let monthPickerDismissalBound = false;
+
+function el(tag, attrs = {}) {
+    const node = document.createElement(tag);
+    Object.entries(attrs).forEach(([key, value]) => node.setAttribute(key, value));
+    return node;
+}
+
+function createChevron(className) {
+    const chevron = el('span', {
+        'aria-hidden': 'true',
+        class: `text-sm font-normal text-slate-500 ${className}`,
+    });
+    chevron.textContent = '▾';
+    return chevron;
+}
+
+function resizeTextarea(textarea) {
+    if (!textarea.getClientRects().length) return;
+    textarea.style.height = 'auto';
+    const borderHeight = textarea.offsetHeight - textarea.clientHeight;
+    const naturalHeight = textarea.scrollHeight + borderHeight;
+    const characters = [...textarea.value];
+    const isOverLimit = characters.length > TEXTAREA_AUTO_GROW_LIMIT;
+    let height = naturalHeight;
+
+    if (isOverLimit) {
+        const width = textarea.getBoundingClientRect().width;
+        const content = characters.slice(0, TEXTAREA_AUTO_GROW_LIMIT).join('');
+        const cached = textareaMaxHeightCache.get(textarea);
+        if (cached?.width === width && cached.content === content) {
+            height = Math.min(height, cached.height);
+        } else {
+            const measurement = textarea.cloneNode(false);
+            measurement.removeAttribute('id');
+            measurement.value = content;
+            measurement.style.position = 'fixed';
+            measurement.style.left = '-10000px';
+            measurement.style.top = '0';
+            measurement.style.visibility = 'hidden';
+            measurement.style.width = `${width}px`;
+            measurement.style.height = 'auto';
+            measurement.style.minHeight = '0';
+            measurement.style.maxHeight = 'none';
+            measurement.style.overflowY = 'hidden';
+            document.body.append(measurement);
+            const measuredHeight =
+                measurement.scrollHeight + measurement.offsetHeight - measurement.clientHeight;
+            measurement.remove();
+            textareaMaxHeightCache.set(textarea, { width, content, height: measuredHeight });
+            height = Math.min(height, measuredHeight);
+        }
+    }
+
+    textarea.style.height = `${height}px`;
+    textarea.style.overflowY = isOverLimit ? 'auto' : 'hidden';
+}
+
+function initializeTextareaAutoResize(textarea) {
+    if (autoResizeTextareas.has(textarea)) {
+        resizeTextarea(textarea);
+        return;
+    }
+    autoResizeTextareas.add(textarea);
+    textarea.addEventListener('input', () => resizeTextarea(textarea));
+    resizeTextarea(textarea);
+}
+
+function bindMonthPickerDismissal() {
+    if (monthPickerDismissalBound) return;
+    monthPickerDismissalBound = true;
+
+    document.addEventListener('click', (event) => {
+        if (activeMonthPicker && !activeMonthPicker.container.contains(event.target)) {
+            activeMonthPicker.close();
+            activeMonthPicker = null;
+        }
+    });
+}
+
+function closeActiveMonthPicker() {
+    if (!activeMonthPicker) return;
+    activeMonthPicker.close();
+    activeMonthPicker = null;
+}
+
+function setMonthInputValue(input, value) {
+    input.value = value ?? '';
+    monthPickerSync.get(input)?.sync();
+}
+
+function initializeMonthPicker(input, labelText) {
+    if (monthPickerSync.has(input)) return;
+
+    // Blade の初期行の legend はクラスがテストで固定されているため、見た目のクラスを実行時に足す
+    input.closest('fieldset')?.querySelector('legend')?.classList.add('text-xs', 'text-slate-600');
+
+    bindMonthPickerDismissal();
+
+    const picker = el('div', { class: 'relative mt-2 flex w-full gap-2' });
+    const yearButton = el('button', {
+        type: 'button',
+        'aria-haspopup': 'listbox',
+        'aria-expanded': 'false',
+        'aria-label': `${labelText}の年を選択`,
+        class: `${MONTH_CONTROL_CLS} flex-1`,
+    });
+    const yearText = el('span');
+    const chevron = createChevron('');
+    yearButton.append(yearText, chevron);
+
+    const monthSelect = el('select', {
+        'aria-label': `${labelText}の月を選択`,
+        class: `${MONTH_CONTROL_CLS} w-full appearance-none pr-8`,
+    });
+    const monthControl = el('div', { class: 'relative flex-1' });
+    monthControl.append(
+        monthSelect,
+        createChevron('pointer-events-none absolute right-3 top-1/2 -translate-y-1/2'),
+    );
+    monthSelect.add(new Option('月を選択', ''));
+    for (let month = 1; month <= 12; month += 1) {
+        const value = String(month).padStart(2, '0');
+        monthSelect.add(new Option(`${value}月`, value));
+    }
+
+    const listId = `month-year-list-${++monthPickerId}`;
+    yearButton.setAttribute('aria-controls', listId);
+    const yearList = el('div', {
+        id: listId,
+        role: 'listbox',
+        'aria-label': `${labelText}の年`,
+        class: 'absolute left-0 top-full z-20 mt-1 max-h-48 w-1/2 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-md',
+    });
+    yearList.hidden = true;
+
+    let selectedYear = null;
+    let selectedMonth = '';
+    const yearOptions = [];
+
+    for (let year = MAX_MONTH_YEAR; year >= MIN_MONTH_YEAR; year -= 1) {
+        const option = el('button', {
+            type: 'button',
+            role: 'option',
+            tabindex: '-1',
+            'aria-selected': 'false',
+            class: 'block w-full px-3 py-1 text-left text-sm font-normal hover:bg-brand-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand',
+        });
+        option.textContent = `${year}年`;
+        option.dataset.year = String(year);
+        option.addEventListener('click', () => {
+            selectedYear = year;
+            commit();
+            closeMenu();
+            yearButton.focus();
+        });
+        yearList.append(option);
+        yearOptions.push({ year, button: option });
+    }
+
+    function renderSelection() {
+        yearText.textContent = selectedYear ? `${selectedYear}年` : '年を選択';
+        monthSelect.value = selectedMonth;
+        yearOptions.forEach(({ year, button }) => {
+            const selected = year === selectedYear;
+            button.setAttribute('aria-selected', String(selected));
+            button.classList.toggle('bg-brand-bg', selected);
+            button.classList.toggle('text-brand', selected);
+        });
+    }
+
+    function syncFromInput() {
+        const [year, month] = input.value.split('-');
+        selectedYear = year ? Number(year) : null;
+        selectedMonth = month ?? '';
+        renderSelection();
+    }
+
+    function commit() {
+        input.value = selectedYear && selectedMonth
+            ? `${selectedYear}-${selectedMonth}`
+            : '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        renderSelection();
+    }
+
+    function closeMenu() {
+        yearList.hidden = true;
+        yearButton.setAttribute('aria-expanded', 'false');
+        if (activeMonthPicker?.container === picker) {
+            activeMonthPicker = null;
+        }
+    }
+
+    function openMenu() {
+        closeActiveMonthPicker();
+        yearList.hidden = false;
+        yearButton.setAttribute('aria-expanded', 'true');
+        const currentYear = Math.min(
+            MAX_MONTH_YEAR,
+            Math.max(MIN_MONTH_YEAR, new Date().getFullYear()),
+        );
+        const currentOption = yearOptions.find(({ year }) => year === currentYear)?.button;
+        if (currentOption) {
+            yearList.scrollTop = currentOption.offsetTop;
+            currentOption.focus({ preventScroll: true });
+        }
+        activeMonthPicker = { container: picker, close: closeMenu };
+    }
+
+    yearButton.addEventListener('click', () => {
+        if (yearList.hidden) {
+            openMenu();
+        } else {
+            closeMenu();
+        }
+    });
+    monthSelect.addEventListener('focus', closeMenu);
+    monthSelect.addEventListener('change', () => {
+        selectedMonth = monthSelect.value;
+        commit();
+    });
+    yearList.addEventListener('keydown', (event) => {
+        const currentIndex = yearOptions.findIndex(({ button }) => button === event.target);
+        let nextIndex;
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            closeMenu();
+            yearButton.focus();
+        } else if (event.key === 'ArrowDown') {
+            nextIndex = Math.min(yearOptions.length - 1, currentIndex + 1);
+        } else if (event.key === 'ArrowUp') {
+            nextIndex = Math.max(0, currentIndex - 1);
+        } else if (event.key === 'Home') {
+            nextIndex = 0;
+        } else if (event.key === 'End') {
+            nextIndex = yearOptions.length - 1;
+        }
+        if (nextIndex !== undefined) {
+            event.preventDefault();
+            yearOptions[nextIndex].button.focus();
+        }
+    });
+
+    input.hidden = true;
+    input.after(picker);
+    picker.append(yearButton, yearList, monthControl);
+    monthPickerSync.set(input, { sync: syncFromInput });
+    syncFromInput();
+}
+
+function initializeMonthPickers(container) {
+    container.querySelectorAll('input[type="month"]').forEach((input) => {
+        const labelText =
+            input.getAttribute('aria-label') ??
+            input.closest('fieldset')?.querySelector('legend')?.textContent?.trim() ??
+            '年月';
+        initializeMonthPicker(input, labelText);
+    });
+}
+
+function labeledInput(labelText, input) {
+    if (input.type === 'month') {
+        const fieldset = el('fieldset', { class: 'min-w-0' });
+        const legend = el('legend', {
+            class: 'block text-xs font-bold text-slate-600',
+        });
+        legend.textContent = labelText;
+        fieldset.append(legend, input);
+        initializeMonthPicker(input, labelText);
+        return fieldset;
+    }
+
+    const wrap = el('div', { class: 'min-w-0' });
+    const label = el('label', { class: 'block text-xs font-bold text-slate-600' });
+    if (input.tagName === 'SELECT') {
+        const inputId = input.id || `mypage-select-${++selectFieldId}`;
+        input.id = inputId;
+        label.setAttribute('for', inputId);
+        label.textContent = labelText;
+        input.className = `${MONTH_CONTROL_CLS} w-full appearance-none pr-8`;
+        const control = el('div', { class: 'relative mt-2' });
+        control.append(
+            input,
+            createChevron('pointer-events-none absolute right-3 top-1/2 -translate-y-1/2'),
+        );
+        wrap.append(label, control);
+        return wrap;
+    }
+
+    label.append(document.createTextNode(labelText), input);
+    wrap.append(label);
+    if (input.tagName === 'TEXTAREA') {
+        initializeTextareaAutoResize(input);
+    }
+    return wrap;
+}
+
+function profileRemoveButton(onRemove, label) {
+    const button = el('button', {
+        type: 'button',
+        'aria-label': label,
+        class: 'group absolute right-2 top-2 inline-flex h-10 w-10 items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand disabled:cursor-not-allowed disabled:opacity-60',
+    });
+    const icon = el('span', {
+        'aria-hidden': 'true',
+        class: 'inline-flex h-6 w-6 items-center justify-center rounded-full text-base font-bold leading-none text-slate-500 transition-colors group-hover:bg-slate-200 group-focus-visible:bg-slate-200',
+    });
+    icon.textContent = '×';
+    button.append(icon);
+    button.addEventListener('click', onRemove);
+    return button;
+}
+
+function valuesFromRow(row, fields) {
+    return Object.fromEntries(
+        fields.map((field) => [field, row.querySelector(`[data-field="${field}"]`)?.value ?? '']),
+    );
+}
+
+function textOrNull(value) {
+    const trimmed = value.trim();
+    return trimmed === '' ? null : trimmed;
+}
+
+function countText(value) {
+    return [...value].length;
+}
+
+let educationRows;
+let qualificationsState;
+
+export function initializeEducationRows(educations) {
+    if (!educationRows) {
+        const educationBox = document.getElementById('educations');
+        // Blade の初期行と入れ物はクラスがテストで固定されているため、共通の見た目クラスを実行時に足す
+        educationBox.classList.add('space-y-3');
+        initializeMonthPickers(educationBox);
+
+        function updateEducationButtons() {
+            const rows = [...educationBox.querySelectorAll('.education-row')];
+            rows.forEach((row) => {
+                row.querySelector('[aria-label="この学歴を削除"]').disabled = rows.length === 1;
+            });
+            document.getElementById('btn-add-education').disabled = rows.length >= MAX_EDUCATIONS;
+        }
+
+        function removeEducationRow(row) {
+            if (educationBox.querySelectorAll('.education-row').length > 1) {
+                row.remove();
+                updateEducationButtons();
+            }
+        }
+
+        function fillEducationRow(row, item = {}) {
+            ['school_name', 'department'].forEach((field) => {
+                row.querySelector(`[data-field="${field}"]`).value = item[field] ?? '';
+            });
+            setMonthInputValue(
+                row.querySelector('[data-field="enrollment_ym"]'),
+                item.enrollment_ym ?? '',
+            );
+            setMonthInputValue(
+                row.querySelector('[data-field="graduation_ym"]'),
+                item.graduation_ym ?? '',
+            );
+        }
+
+        function addEducationRow(item = {}, preserveExisting = false) {
+            if (
+                !preserveExisting &&
+                educationBox.querySelectorAll('.education-row').length >= MAX_EDUCATIONS
+            ) {
+                return;
+            }
+
+            const row = el('div', { class: `education-row relative ${ROW_CLS}` });
+            const school = el('input', {
+                type: 'text',
+                maxlength: LIMITS.school,
+                placeholder: '例: 東京未来大学',
+                class: INPUT_CLS,
+            });
+            school.value = item.school_name ?? '';
+            school.dataset.field = 'school_name';
+            const department = el('input', {
+                type: 'text',
+                maxlength: LIMITS.department,
+                placeholder: '例: 経済学部 経済学科',
+                class: INPUT_CLS,
+            });
+            department.value = item.department ?? '';
+            department.dataset.field = 'department';
+            const enrollment = el('input', { type: 'month', class: INPUT_CLS });
+            enrollment.value = item.enrollment_ym ?? '';
+            enrollment.dataset.field = 'enrollment_ym';
+            const graduation = el('input', { type: 'month', class: INPUT_CLS });
+            graduation.value = item.graduation_ym ?? '';
+            graduation.dataset.field = 'graduation_ym';
+            const remove = profileRemoveButton(() => removeEducationRow(row), 'この学歴を削除');
+            row.append(
+                labeledInput('学校名', school),
+                labeledInput('学部・学科', department),
+                labeledInput('入学年月', enrollment),
+                labeledInput('卒業・卒業見込年月', graduation),
+                remove,
+            );
+            educationBox.append(row);
+            updateEducationButtons();
+        }
+
+        const initialEducationRow = educationBox.querySelector('.education-row');
+        initialEducationRow?.classList.add(...ROW_CLS.split(' '));
+        initialEducationRow?.querySelector('[aria-label="この学歴を削除"]').addEventListener('click', () => {
+            removeEducationRow(initialEducationRow);
+        });
+        document.getElementById('btn-add-education').addEventListener('click', () => addEducationRow());
+        updateEducationButtons();
+
+        educationRows = {
+            box: educationBox,
+            fill(items) {
+                const saved = items ?? [];
+                const initialRow = educationBox.querySelector('.education-row');
+                if (initialRow) {
+                    fillEducationRow(initialRow, saved[0] ?? {});
+                    saved.slice(1).forEach((item) => addEducationRow(item, true));
+                    updateEducationButtons();
+                } else {
+                    (saved.length > 0 ? saved : [{}]).forEach((item) => addEducationRow(item, true));
+                }
+            },
+        };
+    }
+
+    if (educations !== undefined) {
+        educationRows.fill(educations);
+    }
+
+    return educationRows.box;
+}
+
+export function initializeQualifications(qualifications, hasQualifications) {
+    if (!qualificationsState) {
+        const qualificationBox = document.getElementById('qualifications');
+        // Blade の初期行はクラスがテストで固定されているため、共通の見た目クラスを実行時に足す
+        qualificationBox.querySelectorAll('.qualification-row').forEach((row) => {
+            row.classList.add(...QUAL_ROW_CLS.split(' '));
+        });
+        const qualYes = document.getElementById('has-qual-yes');
+        const qualNo = document.getElementById('has-qual-no');
+        initializeMonthPickers(qualificationBox);
+
+        function applyQualificationState() {
+            qualificationBox.querySelectorAll('input, select, button').forEach((input) => {
+                input.disabled = qualNo.checked;
+            });
+            document.getElementById('btn-add-qualification').disabled = qualNo.checked;
+        }
+
+        function fillQualificationRow(row, item = {}) {
+            row.querySelector('[data-field="name"]').value = item.name ?? '';
+            setMonthInputValue(row.querySelector('[data-field="acquired_ym"]'), item.acquired_ym ?? '');
+        }
+
+        function addQualificationRow(item = {}) {
+            const row = el('div', { class: `qualification-row relative ${QUAL_ROW_CLS}` });
+            const name = el('input', {
+                type: 'text',
+                maxlength: LIMITS.qualification,
+                placeholder: '資格名（40字以内）',
+                'aria-label': '資格名',
+                class: INPUT_CLS,
+            });
+            name.value = item.name ?? '';
+            name.dataset.field = 'name';
+            const acquired = el('input', {
+                type: 'month',
+                'aria-label': '取得年月',
+                class: INPUT_CLS,
+            });
+            acquired.value = item.acquired_ym ?? '';
+            acquired.dataset.field = 'acquired_ym';
+            const remove = profileRemoveButton(() => {
+                row.remove();
+                applyQualificationState();
+            }, 'この資格を削除');
+            const nameField = labeledInput('資格名', name);
+            nameField.classList.add('w-full', 'sm:flex-1');
+            const acquiredField = labeledInput('取得年月', acquired);
+            acquiredField.classList.add('w-full', 'sm:w-64', 'sm:flex-none');
+            row.append(
+                nameField,
+                acquiredField,
+                remove,
+            );
+            qualificationBox.append(row);
+        }
+
+        qualificationBox.querySelectorAll('.qualification-row').forEach((row) => {
+            row.querySelector('[aria-label="この資格を削除"]').addEventListener('click', () => {
+                row.remove();
+                applyQualificationState();
+            });
+        });
+        document.getElementById('btn-add-qualification').addEventListener('click', () => {
+            addQualificationRow();
+        });
+        [qualYes, qualNo].forEach((radio) => {
+            radio.addEventListener('change', applyQualificationState);
+        });
+        applyQualificationState();
+
+        qualificationsState = {
+            box: qualificationBox,
+            qualYes,
+            qualNo,
+            fill(items, hasQualification) {
+                const saved = items ?? [];
+                const rows = [...qualificationBox.querySelectorAll('.qualification-row')];
+                saved.forEach((item, index) => {
+                    if (rows[index]) {
+                        fillQualificationRow(rows[index], item);
+                    } else {
+                        addQualificationRow(item);
+                    }
+                });
+                qualYes.checked = hasQualification === true;
+                qualNo.checked = hasQualification === false;
+                applyQualificationState();
+            },
+        };
+    }
+
+    if (qualifications !== undefined || hasQualifications !== undefined) {
+        qualificationsState.fill(qualifications ?? [], hasQualifications);
+    }
+
+    return qualificationsState;
+}
+
+export function initializeProfileTabs() {
+    document.querySelectorAll('#profile-form textarea').forEach(initializeTextareaAutoResize);
+
+    const requiredTab = document.getElementById('tab-required');
+    const optionalTab = document.getElementById('tab-optional');
+    const requiredPanel = document.getElementById('panel-required');
+    const optionalPanel = document.getElementById('panel-optional');
+
+    function selectTab(selectedTab) {
+        const isRequired = selectedTab === requiredTab;
+        requiredTab.setAttribute('aria-selected', String(isRequired));
+        optionalTab.setAttribute('aria-selected', String(!isRequired));
+        requiredPanel.hidden = !isRequired;
+        optionalPanel.hidden = isRequired;
+        requiredTab.classList.toggle('border-brand', isRequired);
+        requiredTab.classList.toggle('font-bold', isRequired);
+        requiredTab.classList.toggle('text-brand', isRequired);
+        requiredTab.classList.toggle('border-transparent', !isRequired);
+        requiredTab.classList.toggle('text-slate-500', !isRequired);
+        optionalTab.classList.toggle('border-brand', !isRequired);
+        optionalTab.classList.toggle('font-bold', !isRequired);
+        optionalTab.classList.toggle('text-brand', !isRequired);
+        optionalTab.classList.toggle('border-transparent', isRequired);
+        optionalTab.classList.toggle('text-slate-500', isRequired);
+        if (!isRequired) {
+            requestAnimationFrame(() => {
+                optionalPanel.querySelectorAll('textarea').forEach(resizeTextarea);
+            });
+        }
+    }
+
+    requiredTab.addEventListener('click', () => selectTab(requiredTab));
+    optionalTab.addEventListener('click', () => selectTab(optionalTab));
+    [requiredTab, optionalTab].forEach((tab, index, tabs) => {
+        tab.addEventListener('keydown', (event) => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+            event.preventDefault();
+            const nextTab = tabs[(index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+            nextTab.focus();
+            selectTab(nextTab);
+        });
+    });
+}
+
+export function initializeLinksAndFreeEntries(links = [], freeEntries = []) {
+    const linksBox = document.getElementById('links');
+    const freeEntriesBox = document.getElementById('free-entries');
+
+    function updateAddButton(buttonId, box) {
+        document.getElementById(buttonId).disabled = box.children.length >= 5;
+    }
+
+    function addLinkRow(item = {}) {
+        if (linksBox.children.length >= 5) return;
+        const row = el('div', { class: `link-row relative ${ROW_CLS}` });
+        const kind = el('select', { class: INPUT_CLS, 'aria-label': 'リンクの種別' });
+        LINK_KINDS.forEach((linkKind) => kind.add(new Option(linkKind, linkKind)));
+        kind.value = item.kind ?? LINK_KINDS[0];
+        kind.dataset.field = 'kind';
+        const url = el('input', {
+            type: 'text',
+            inputmode: 'url',
+            placeholder: 'https://',
+            class: INPUT_CLS,
+        });
+        url.value = item.url ?? '';
+        url.dataset.field = 'url';
+        row.append(
+            labeledInput('種別', kind),
+            labeledInput('URL', url),
+            profileRemoveButton(() => {
+                row.remove();
+                updateAddButton('btn-add-link', linksBox);
+            }, 'このリンクを削除'),
+        );
+        linksBox.append(row);
+        updateAddButton('btn-add-link', linksBox);
+    }
+
+    function addFreeEntry(item = {}) {
+        if (freeEntriesBox.children.length >= 5) return;
+        const row = el('div', { class: `free-row relative ${ROW_CLS}` });
+        const title = el('input', {
+            type: 'text',
+            maxlength: LIMITS.freeTitle,
+            placeholder: 'タイトル（50字以内）',
+            class: INPUT_CLS,
+        });
+        title.value = item.title ?? '';
+        title.dataset.field = 'title';
+        const content = el('textarea', {
+            rows: 3,
+            maxlength: LIMITS.freeContent,
+            placeholder: '内容（1,000字以内）',
+            class: TEXTAREA_CLS,
+        });
+        content.value = item.content ?? '';
+        content.dataset.field = 'content';
+        row.append(
+            labeledInput('タイトル', title),
+            labeledInput('本文', content),
+            profileRemoveButton(() => {
+                row.remove();
+                updateAddButton('btn-add-free', freeEntriesBox);
+            }, 'この自由記述を削除'),
+        );
+        freeEntriesBox.append(row);
+        updateAddButton('btn-add-free', freeEntriesBox);
+    }
+
+    if (links.length === 0) {
+        addLinkRow();
+    } else {
+        links.forEach(addLinkRow);
+    }
+    document.getElementById('btn-add-link').addEventListener('click', () => addLinkRow());
+    updateAddButton('btn-add-link', linksBox);
+
+    if (freeEntries.length === 0) {
+        addFreeEntry();
+    } else {
+        freeEntries.forEach(addFreeEntry);
+    }
+    document.getElementById('btn-add-free').addEventListener('click', () => addFreeEntry());
+    updateAddButton('btn-add-free', freeEntriesBox);
+
+    return { linksBox, freeEntriesBox };
+}
+
 export default async function init() {
     const form = document.getElementById('profile-form');
+    const errorBox = document.getElementById('form-error');
+    const saveComplete = document.getElementById('save-complete');
+    const loadError = document.getElementById('load-error');
+    const saveButton = document.querySelector('[form="profile-form"]');
+
+    initializeProfileTabs();
+
+    let profile;
     try {
-        const profile = await api('/api/v1/profile');
-        // TODO: 取得した値を各入力欄へ入れる（学歴は #educations へ行を追加する）
-        void profile;
+        profile = await api('/api/v1/profile');
     } catch {
-        document.getElementById('load-error').hidden = false;
+        loadError.hidden = false;
+        form.hidden = true;
+        saveButton.disabled = true;
         return;
     }
 
-    form?.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        // TODO: 入力欄の値を集めて送る
-        await api('/api/v1/profile', { method: 'PUT', body: {} });
-        document.getElementById('save-complete').hidden = false;
+    const educationBox = initializeEducationRows(profile.academic_background);
+
+    const textFields = [
+        ['self-pr', 'self_pr', LIMITS.longText],
+        ['gakuchika', 'gakuchika', LIMITS.longText],
+        ['strengths', 'strengths', LIMITS.longText],
+        ['weaknesses', 'weaknesses', LIMITS.longText],
+        ['academic-other', 'extracurricular', LIMITS.longText],
+        ['club', 'club_circle', LIMITS.longText],
+        ['hobby', 'hobbies_skills', LIMITS.hobby],
+    ];
+
+    textFields.forEach(([id, key, limit]) => {
+        const textarea = document.getElementById(id);
+        textarea.value = profile[key] ?? '';
+        textarea.maxLength = limit;
+        initializeTextareaAutoResize(textarea);
+        const counter = el('span', { class: 'mt-1 block text-right text-xs text-slate-500' });
+        const updateCounter = () => {
+            counter.textContent = `${countText(textarea.value)} / ${limit}字`;
+        };
+        textarea.addEventListener('input', updateCounter);
+        updateCounter();
+        textarea.after(counter);
     });
+
+    const { box: qualificationBox, qualNo } = initializeQualifications(
+        profile.qualifications,
+        profile.has_qualifications,
+    );
+
+    const { linksBox, freeEntriesBox } = initializeLinksAndFreeEntries(
+        profile.links ?? [],
+        profile.free_entries ?? [],
+    );
+
+    function showError(message) {
+        errorBox.textContent = message;
+        errorBox.hidden = false;
+        errorBox.focus?.();
+    }
+
+    form.addEventListener('input', () => {
+        errorBox.hidden = true;
+        saveComplete.hidden = true;
+    });
+
+    form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        errorBox.hidden = true;
+        saveComplete.hidden = true;
+
+        const academic = [...educationBox.querySelectorAll('.education-row')]
+            .map((row) => valuesFromRow(row, ['school_name', 'department', 'enrollment_ym', 'graduation_ym']))
+            .filter((row) => Object.values(row).some((value) => value.trim() !== ''))
+            .map((row) => ({
+                school_name: textOrNull(row.school_name),
+                department: textOrNull(row.department),
+                enrollment_ym: row.enrollment_ym || null,
+                graduation_ym: row.graduation_ym || null,
+            }));
+
+        let qualificationRows = [...qualificationBox.querySelectorAll('.qualification-row')]
+            .map((row) => valuesFromRow(row, ['name', 'acquired_ym']));
+        const hasQualificationInput = qualificationRows.some(
+            (row) => row.name.trim() !== '' || row.acquired_ym !== '',
+        );
+        if (qualNo.checked && hasQualificationInput) {
+            if (!window.confirm('入力した資格は削除されます。よろしいですか？')) return;
+        }
+        qualificationRows = qualificationRows
+            .filter((row) => row.name.trim() !== '' || row.acquired_ym !== '')
+            .map((row) => ({
+                name: textOrNull(row.name),
+                acquired_ym: row.acquired_ym || null,
+            }));
+
+        if (academic.some((row) =>
+            countText(row.school_name ?? '') > LIMITS.school ||
+            countText(row.department ?? '') > LIMITS.department
+        )) {
+            showError('学校名・学部学科は50字以内で入力してください');
+            return;
+        }
+        if (qualificationRows.some((row) => countText(row.name ?? '') > LIMITS.qualification)) {
+            showError(`${LIMITS.qualification}字以内で入力してください`);
+            return;
+        }
+        const oversizedText = textFields.find(([id, , limit]) =>
+            countText(document.getElementById(id).value) > limit,
+        );
+        if (oversizedText) {
+            showError(`${oversizedText[2]}字以内で入力してください`);
+            return;
+        }
+        const links = [...linksBox.querySelectorAll('.link-row')]
+            .map((row) => valuesFromRow(row, ['kind', 'url']))
+            .filter((row) => row.url.trim() !== '')
+            .map((row) => ({ kind: row.kind, url: row.url.trim() }));
+        if (links.some((link) => !/^https?:\/\//i.test(link.url))) {
+            showError('URLは http:// または https:// で始まる形式で入力してください');
+            return;
+        }
+
+        const freeEntries = [...freeEntriesBox.querySelectorAll('.free-row')]
+            .map((row) => valuesFromRow(row, ['title', 'content']))
+            .filter((row) => row.title.trim() !== '' || row.content.trim() !== '')
+            .map((row) => ({
+                title: textOrNull(row.title),
+                content: textOrNull(row.content),
+            }));
+        if (freeEntries.some((entry) =>
+            countText(entry.title ?? '') > LIMITS.freeTitle ||
+            countText(entry.content ?? '') > LIMITS.freeContent
+        )) {
+            showError('自由記述のタイトルは50字以内、本文は1,000字以内で入力してください');
+            return;
+        }
+
+        const qualYes = document.getElementById('has-qual-yes');
+        const hasQualifications = qualYes.checked
+            ? true
+            : qualNo.checked
+              ? false
+              : profile.has_qualifications;
+        const body = {
+            academic_background: academic,
+            has_qualifications: hasQualifications,
+            qualifications: qualNo.checked ? [] : qualificationRows,
+            links,
+            free_entries: freeEntries,
+        };
+        textFields.forEach(([id, key]) => {
+            body[key] = textOrNull(document.getElementById(id).value);
+        });
+
+        saveButton.disabled = true;
+        try {
+            profile = await api('/api/v1/profile', { method: 'PUT', body });
+            saveComplete.hidden = false;
+        } catch (error) {
+            showError(firstError(error) ?? '保存できませんでした。時間をおいて再度お試しください。');
+        } finally {
+            saveButton.disabled = false;
+        }
+    });
+}
+
+function firstError(error) {
+    const errors = error?.errors ?? error?.body?.errors;
+    if (errors && typeof errors === 'object') {
+        const first = Object.values(errors).flat()[0];
+        if (first) return first;
+    }
+    return error?.body?.detail ?? null;
 }

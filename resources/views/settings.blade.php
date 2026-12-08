@@ -4,53 +4,77 @@
 @section('page', 'settings')
 
 @section('content')
-    <h1>設定</h1>
-    {{-- No.10（詳細設計書 第4章）。処理は resources/js/screens/settings.js --}}
-    <div id="demo-banner" hidden>
-        <p>体験用アカウントでログイン中です。この画面の一部は使えません。</p>
-    </div>
-
-    <section>
-        <h2>アカウント</h2>
-        <button id="btn-change-email" type="button">メールアドレスを変更</button>
-        <form id="email-form" hidden>
-            <label for="email">新しいメールアドレス</label>
-            <input id="email" name="email" type="email" required autocomplete="email">
-            <button type="submit">変更する</button>
-            <p id="email-notice" hidden>確認メールを送りました。</p>
-        </form>
-        <button id="btn-change-password" type="button">パスワードを変更</button>
-        <form id="password-form" hidden>
-            <label for="password">新しいパスワード</label>
-            <input id="password" name="password" type="password" required autocomplete="new-password">
-            <button type="submit">変更する</button>
-        </form>
-    </section>
-
-    <section>
-        <h2>LINE連携</h2>
-        <p id="line-status"></p>
-        <button id="btn-link-code" type="button">連携コードを発行</button>
-        <div id="link-code-display" hidden>
-            <p>連携コード：<strong id="link-code"></strong>（10分間有効）</p>
-            <p>ShuPort の LINE 公式アカウントに、このコードを送ってください。</p>
+    <div class="mx-auto max-w-[880px]">
+        <h1 class="text-[22px] font-bold text-navy">設定</h1>
+        {{-- No.10（画面詳細設計書「認証・ホーム・設定」v0.3 第8章）。処理は resources/js/screens/settings.js --}}
+        <div id="demo-banner" class="mt-4 rounded-xl border border-orange-200 bg-orange-50 px-4 py-3 text-sm text-orange-800" hidden>
+            <p>体験用アカウントのため、アカウント設定・LINE連携・退会は利用できません</p>
         </div>
-        <button id="btn-unlink" type="button">連携を解除</button>
-    </section>
+        <p id="settings-toast" class="mt-4 rounded-xl border border-blue-200 bg-brand-bg px-4 py-3 text-sm text-navy" hidden></p>
 
-    <section>
-        <h2>規約</h2>
-        {{-- TODO: 規約・プライバシーポリシーの本文は確定後にここへ入れる --}}
-        <div id="terms-body"></div>
-    </section>
+        <section id="account-card" class="mt-5 rounded-2xl border border-slate-200 bg-white px-6 py-5">
+            <h2 class="text-base font-bold text-slate-800">アカウント</h2>
+            <div class="mt-4 flex flex-wrap gap-3">
+                <button id="btn-change-email" type="button" class="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-600">メールアドレスを変更</button>
+                <button id="btn-change-password" type="button" class="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-600">パスワードを変更</button>
+            </div>
+            <form id="email-form" class="mt-5 border-t border-slate-100 pt-5" hidden>
+                <label for="email" class="mb-2 block text-xs font-bold text-slate-600">新しいメールアドレス</label>
+                <input id="email" name="email" type="email" required maxlength="254" autocomplete="email" class="h-11 w-full max-w-md rounded-xl border border-slate-300 px-3 text-sm outline-none focus:border-brand">
+                <div class="mt-4">
+                    <button type="submit" class="rounded-xl bg-navy px-5 py-2.5 text-sm font-bold text-white shadow-sm disabled:opacity-60">変更する</button>
+                </div>
+                <p id="email-error" class="mt-3 text-sm text-red-600" hidden></p>
+                <p id="email-notice" class="mt-3 rounded-xl border border-blue-200 bg-brand-bg px-4 py-3 text-sm text-navy" hidden>確認メールを送信しました。メール内のリンクを押すと変更が完了します</p>
+            </form>
+            <form id="password-form" class="mt-5 border-t border-slate-100 pt-5" hidden>
+                <div>
+                    <label for="current-password" class="mb-2 block text-xs font-bold text-slate-600">現在のパスワード</label>
+                    <input id="current-password" name="current-password" type="password" required autocomplete="current-password" class="h-11 w-full max-w-md rounded-xl border border-slate-300 px-3 text-sm outline-none focus:border-brand">
+                </div>
+                <div class="mt-4">
+                    <label for="password" class="mb-2 block text-xs font-bold text-slate-600">新しいパスワード</label>
+                    <input id="password" name="password" type="password" required autocomplete="new-password" class="h-11 w-full max-w-md rounded-xl border border-slate-300 px-3 text-sm outline-none focus:border-brand">
+                </div>
+                <div class="mt-4">
+                    <label for="password-confirm" class="mb-2 block text-xs font-bold text-slate-600">新しいパスワード（確認）</label>
+                    <input id="password-confirm" name="password-confirm" type="password" required autocomplete="new-password" class="h-11 w-full max-w-md rounded-xl border border-slate-300 px-3 text-sm outline-none focus:border-brand">
+                </div>
+                <p class="mt-3 text-sm text-slate-500">パスワードは8文字以上で、英大文字・英小文字・数字をすべて含めてください</p>
+                <div class="mt-4">
+                    <button type="submit" class="rounded-xl bg-navy px-5 py-2.5 text-sm font-bold text-white shadow-sm disabled:opacity-60">変更する</button>
+                </div>
+                <p id="password-error" class="mt-3 text-sm text-red-600" hidden></p>
+            </form>
+        </section>
 
-    <section>
-        <h2>退会</h2>
-        <p>退会すると、登録した企業・ES・予定・タスクはすべて削除され、元に戻せません。</p>
-        <label>
-            <input type="checkbox" id="delete-agree">
-            内容を理解しました
-        </label>
-        <button id="btn-delete-account" type="button" disabled>退会する</button>
-    </section>
+        <section id="line-card" class="mt-5 rounded-2xl border border-slate-200 bg-white px-6 py-5">
+            <h2 class="text-base font-bold text-slate-800">LINE連携</h2>
+            <p id="line-suspension-notice" class="mt-3 rounded-xl border border-orange-200 bg-orange-50 px-4 py-3 text-sm text-orange-800" hidden>今月のLINE通知は上限に達したため停止しています。予定と締切はWeb画面で確認してください</p>
+            <p class="mt-3 text-sm leading-relaxed text-slate-600">連携コードを発行し、ShuPortのLINE公式アカウントに送ると連携できます。毎日20:00に、翌日の予定・3日以内のES締切・未完了のタスクが届きます</p>
+            <p id="line-status" class="mt-3 text-sm font-bold text-slate-700"></p>
+            <div class="mt-4 flex flex-wrap gap-3">
+                <button id="btn-link-code" type="button" class="rounded-xl bg-brand px-4 py-2.5 text-sm font-bold text-white shadow-sm disabled:opacity-60">連携コードを発行</button>
+                <button id="btn-unlink" type="button" class="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-600">LINE連携の解除（通知を止める）</button>
+            </div>
+            <div id="link-code-display" class="mt-4 rounded-xl bg-brand-bg px-4 py-4" hidden>
+                <p class="text-sm text-navy">連携コード（10分間・1回だけ有効）：<strong id="link-code" class="text-lg tracking-widest"></strong></p>
+                <p class="mt-1 text-sm text-slate-600">ShuPort の LINE 公式アカウントに、このコードを送ってください。</p>
+            </div>
+        </section>
+
+        <section class="mt-5 rounded-2xl border border-slate-200 bg-white px-6 py-5">
+            <h2 class="text-base font-bold text-slate-800">利用規約・プライバシーポリシー</h2>
+            {{-- 規約・プライバシーポリシーの本文は未確定（B-4）のため、確定後にここへ入れる --}}
+            <div id="terms-body" class="mt-3 text-sm text-slate-500">
+                <p>（本文は確定後に掲載します）</p>
+            </div>
+        </section>
+
+        <section id="withdraw-card" class="mt-5 rounded-2xl border border-red-200 bg-white px-6 py-5">
+            <h2 class="text-base font-bold text-red-700">退会</h2>
+            <p class="mt-3 text-sm leading-relaxed text-slate-600">退会すると、登録したデータはすぐに削除されます。バックアップの中には最大30日間残り、その後自動で削除されます</p>
+            <button id="btn-delete-account" type="button" class="mt-4 rounded-xl border border-red-200 bg-white px-4 py-2.5 text-sm font-bold text-red-600">退会する</button>
+        </section>
+    </div>
 @endsection

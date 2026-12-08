@@ -20,8 +20,10 @@ use App\Support\LoginInfoCipher;
 use App\Support\LoginInfoCipherException;
 use App\Support\ProblemDetails;
 use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
@@ -37,7 +39,8 @@ class CompanyController extends Controller
     public function store(StoreCompanyRequest $request): JsonResponse
     {
         $user = $request->user();
-        $name = Company::normalizeName((string) $request->validated('name'));
+        $companyName = trim((string) $request->validated('name'));
+        $name = Company::normalizeName($companyName);
 
         $existing = Company::query()
             ->where('user_id', $user->id)
@@ -57,7 +60,8 @@ class CompanyController extends Controller
 
         $company = Company::create([
             'user_id' => $user->id,
-            'company_name' => $name,
+            // 企業名は入力したまま保存し、画面にはこの名前を出す（DB定義書 v8）
+            'company_name' => $companyName,
             'normalized_company_name' => $name,
             'industry' => $request->validated('industry'),
             'job_info_text' => $request->validated('job_description'),
@@ -118,39 +122,46 @@ class CompanyController extends Controller
             return $company;
         }
 
-        $inFlight = $this->inFlightJob($company->id, '企業研究');
+        // 同じ企業の二重投入を防ぐ（4.10 2.4）。確認から投入までをロックの中で行う。取れないときは SV 判断（2026-12-04）
+        try {
+            return Cache::lock('research:'.$company->id, 10)->block(10, function () use ($request, $company): JsonResponse {
+                $inFlight = $this->inFlightJob($company->id, '企業研究');
 
-        if ($inFlight !== null) {
-            return response()->json(['data' => [
-                'company_id' => $company->id,
-                'job_id' => $inFlight->id,
-                'research_job_status' => 'queued',
-                'estimated_seconds' => 30,
-            ]], 202);
+                if ($inFlight !== null) {
+                    return response()->json(['data' => [
+                        'company_id' => $company->id,
+                        'job_id' => $inFlight->id,
+                        'research_job_status' => 'queued',
+                        'estimated_seconds' => 30,
+                    ]], 202);
+                }
+
+                if (! AiUsageGate::researchAllowed($request->user()->id)) {
+                    return ProblemDetails::response(429, '本日の企業研究の上限（20回）に達しました。明日以降に再実行できます', $request);
+                }
+
+                if (! app(GeminiApiService::class)->isAvailable()) {
+                    $this->recordFailedJob('企業研究', $company->id);
+
+                    return response()->json(['data' => [
+                        'company_id' => $company->id,
+                        'job_id' => null,
+                        'research_job_status' => 'skipped_ai_unavailable',
+                    ]]);
+                }
+
+                $job = $this->startResearch($request->user()->id, $company->id);
+
+                return response()->json(['data' => [
+                    'company_id' => $company->id,
+                    'job_id' => $job->id,
+                    'research_job_status' => 'queued',
+                    'estimated_seconds' => 30,
+                ]], 202);
+            });
+        } catch (LockTimeoutException) {
+            return $this->lockTimeoutResponse($request, $company->id, '企業研究', 'research_job_status');
         }
-
-        if (! AiUsageGate::researchAllowed($request->user()->id)) {
-            return ProblemDetails::response(429, '本日の企業研究の上限（20回）に達しました。明日以降に再実行できます', $request);
-        }
-
-        if (! app(GeminiApiService::class)->isAvailable()) {
-            $this->recordFailedJob('企業研究', $company->id);
-
-            return response()->json(['data' => [
-                'company_id' => $company->id,
-                'job_id' => null,
-                'research_job_status' => 'skipped_ai_unavailable',
-            ]]);
-        }
-
-        $job = $this->startResearch($request->user()->id, $company->id);
-
-        return response()->json(['data' => [
-            'company_id' => $company->id,
-            'job_id' => $job->id,
-            'research_job_status' => 'queued',
-            'estimated_seconds' => 30,
-        ]], 202);
     }
 
     /**
@@ -166,39 +177,46 @@ class CompanyController extends Controller
             return $company;
         }
 
-        $inFlight = $this->inFlightJob($company->id, '最新トピックス再取得');
+        // 同じ企業のトピックスの二重投入を防ぐ（4.10 2.4）。確認から投入までをロックの中で行う。取れないときは SV 判断（2026-12-04）
+        try {
+            return Cache::lock('topics:'.$company->id, 10)->block(10, function () use ($request, $company): JsonResponse {
+                $inFlight = $this->inFlightJob($company->id, '最新トピックス再取得');
 
-        if ($inFlight !== null) {
-            return response()->json(['data' => [
-                'company_id' => $company->id,
-                'job_id' => $inFlight->id,
-                'topics_status' => 'queued',
-                'estimated_seconds' => 30,
-            ]], 202);
+                if ($inFlight !== null) {
+                    return response()->json(['data' => [
+                        'company_id' => $company->id,
+                        'job_id' => $inFlight->id,
+                        'topics_status' => 'queued',
+                        'estimated_seconds' => 30,
+                    ]], 202);
+                }
+
+                if (! AiUsageGate::researchAllowed($request->user()->id)) {
+                    return ProblemDetails::response(429, '本日の企業研究の上限（20回）に達しました。明日以降に再実行できます', $request);
+                }
+
+                if (! app(GeminiApiService::class)->isAvailable()) {
+                    return response()->json(['data' => [
+                        'company_id' => $company->id,
+                        'job_id' => null,
+                        'topics_status' => 'unavailable',
+                    ]]);
+                }
+
+                $usageLog = AiUsageGate::record($request->user()->id, (string) config('ai.gemini.model'), '最新トピックス再取得');
+                $job = AiJobBase::createRecord('最新トピックス再取得', $company->id);
+                RefreshCompanyTopicsJob::dispatch($job->id, $company->id, $request->user()->id, $usageLog->id);
+
+                return response()->json(['data' => [
+                    'company_id' => $company->id,
+                    'job_id' => $job->id,
+                    'topics_status' => 'queued',
+                    'estimated_seconds' => 30,
+                ]], 202);
+            });
+        } catch (LockTimeoutException) {
+            return $this->lockTimeoutResponse($request, $company->id, '最新トピックス再取得', 'topics_status');
         }
-
-        if (! AiUsageGate::researchAllowed($request->user()->id)) {
-            return ProblemDetails::response(429, '本日の企業研究の上限（20回）に達しました。明日以降に再実行できます', $request);
-        }
-
-        if (! app(GeminiApiService::class)->isAvailable()) {
-            return response()->json(['data' => [
-                'company_id' => $company->id,
-                'job_id' => null,
-                'topics_status' => 'unavailable',
-            ]]);
-        }
-
-        AiUsageGate::record($request->user()->id, (string) config('ai.gemini.model'), '最新トピックス再取得');
-        $job = AiJobBase::createRecord('最新トピックス再取得', $company->id);
-        RefreshCompanyTopicsJob::dispatch($job->id);
-
-        return response()->json(['data' => [
-            'company_id' => $company->id,
-            'job_id' => $job->id,
-            'topics_status' => 'queued',
-            'estimated_seconds' => 30,
-        ]], 202);
     }
 
     /**
@@ -568,6 +586,26 @@ class CompanyController extends Controller
     }
 
     /**
+     * API-09・API-10 で10秒待ってもロックが取れなかったときの応答（SV 判断 2026-12-04）。
+     * ロックの外で処理中のジョブを1回だけ確かめ、あれば 202 でその job_id、無ければ 409 を返す。
+     */
+    private function lockTimeoutResponse(Request $request, string $companyId, string $jobType, string $statusKey): JsonResponse
+    {
+        $inFlight = $this->inFlightJob($companyId, $jobType);
+
+        if ($inFlight !== null) {
+            return response()->json(['data' => [
+                'company_id' => $companyId,
+                'job_id' => $inFlight->id,
+                $statusKey => 'queued',
+                'estimated_seconds' => 30,
+            ]], 202);
+        }
+
+        return ProblemDetails::response(409, '同じ企業の処理が進んでいます。時間をおいて再度お試しください', $request);
+    }
+
+    /**
      * メインAIが使えないときに作る、状態「失敗」の ai_jobs 行（API定義書 v18 6.3 の注記）。
      */
     private function recordFailedJob(string $jobType, string $companyId): void
@@ -581,9 +619,9 @@ class CompanyController extends Controller
      */
     private function startResearch(string $userId, string $companyId): AiJob
     {
-        AiUsageGate::record($userId, (string) config('ai.gemini.model'), '企業研究');
+        $usageLog = AiUsageGate::record($userId, (string) config('ai.gemini.model'), '企業研究');
         $job = AiJobBase::createRecord('企業研究', $companyId);
-        ResearchCompanyJob::dispatch($job->id);
+        ResearchCompanyJob::dispatch($job->id, $companyId, $userId, $usageLog->id);
 
         return $job;
     }

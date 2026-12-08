@@ -28,11 +28,20 @@ class DemoController extends Controller
         $email = config('shuport.demo_login.email');
         $password = config('shuport.demo_login.password');
 
+        $end = is_string($endAt) && $endAt !== ''
+            ? CarbonImmutable::parse($endAt, 'Asia/Tokyo')
+            : null;
+
+        // 終了の値が日付だけのときは、その日の終わり（23:59:59）として読む
+        if ($end !== null && is_string($endAt) && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($endAt)) === 1) {
+            $end = $end->endOfDay();
+        }
+
         $now = CarbonImmutable::now('Asia/Tokyo');
         $inPeriod = is_string($startAt) && $startAt !== ''
-            && is_string($endAt) && $endAt !== ''
+            && $end !== null
             && $now->greaterThanOrEqualTo(CarbonImmutable::parse($startAt, 'Asia/Tokyo'))
-            && $now->lessThanOrEqualTo(CarbonImmutable::parse($endAt, 'Asia/Tokyo'));
+            && $now->lessThanOrEqualTo($end);
 
         if (! $inPeriod) {
             return ProblemDetails::response(403, $unavailable, $request);

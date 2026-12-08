@@ -12,7 +12,7 @@ use Throwable;
  * ai_jobs に状態を持つ AI ジョブの共通基盤。
  * 状態は「未処理 → 生成中 → 完了／失敗」で、企業の研究状態や ES の生成状態は
  * ai_jobs の最新行で判定する（DB定義書 v7）。
- * 「未処理」「生成中」のまま5分を経過した行は「失敗」として扱う（読み取り側の判定）。
+ * 「未処理」「生成中」のまま5分を経過した行は、読み取り時に「失敗」へ更新する（詳細設計書 v7）。
  */
 abstract class AiJobBase implements ShouldQueue
 {
@@ -42,6 +42,22 @@ abstract class AiJobBase implements ShouldQueue
             'status' => '生成中',
             'started_at' => now(),
         ]);
+    }
+
+    /**
+     * 「未処理」の行だけを「生成中」にする条件付き更新（4.10 の処理の手順1）。
+     * 更新できなかった（行が無い・ほかのワーカーが先に始めた）ときは false を返し、呼び出し側は処理を終える。
+     */
+    protected function claimStarted(): bool
+    {
+        if ($this->aiJobId === null) {
+            return false;
+        }
+
+        return AiJob::query()
+            ->whereKey($this->aiJobId)
+            ->where('status', '未処理')
+            ->update(['status' => '生成中', 'started_at' => now()]) === 1;
     }
 
     protected function markProgress(int $step): void
